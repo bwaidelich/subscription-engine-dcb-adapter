@@ -38,7 +38,7 @@ final readonly class DcbEventStoreAdapter implements EventStoreAdapter
 
     public function lastPosition(): Position
     {
-        $lastSequencedEvent = $this->eventStore->read(Query::all(), DcbReadOptions::create(backwards: true))->first();
+        $lastSequencedEvent = $this->eventStore->read(Query::all(), DcbReadOptions::create(limit: 1, backwards: true))->first();
         return Position::fromInteger($lastSequencedEvent->position->value ?? 0);
     }
 
