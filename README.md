@@ -91,6 +91,118 @@ Subscriber::create(
 
 Query items with `onlyLastEvent` are not supported. See [Filtered subscribers](https://github.com/bwaidelich/subscription-engine/blob/main/docs/how-it-works.md#filtered-subscribers) for how the engine applies filters.
 
+## Subscribers that append events
+
+A subscriber can react to an event by appending new ones. If the process is killed after that, but before the progress of the subscription is saved, the event is [handled again](https://github.com/bwaidelich/subscription-engine/blob/main/docs/how-it-works.md#what-is-guaranteed) and the new events would be appended twice.
+
+To prevent that, tag the new events with the subscriber and the position of the event that caused them, for example `reaction:request-payment:1234`, and only append them if there is no event with that tag yet.
+
+> [!NOTE]
+> `DoctrineEventStore` can't append events within a transaction. Create the event store with a different connection than the subscription store. With SQLite, they also need separate database files.
+
+### Without a domain rule
+
+A reaction always comes after its cause, so only events after that position have to be checked:
+
+```php
+use Wwwision\DCBEventStore\AppendCondition\AppendCondition;
+use Wwwision\DCBEventStore\Event\Event;
+use Wwwision\DCBEventStore\Exceptions\ConditionalAppendFailed;
+use Wwwision\DCBEventStore\Query\Query;
+use Wwwision\DCBEventStore\Query\QueryItem;
+use Wwwision\DCBEventStore\SequencedEvent\SequencedEvent;
+use Wwwision\SubscriptionEngine\Subscriber\Subscriber;
+
+Subscriber::create(
+    id: 'request-payment',
+    handler: function (SequencedEvent $cause) use ($eventStore): void {
+        $orderId = json_decode($cause->event->data->value, true)['orderId'];
+        $reactionTag = "reaction:request-payment:{$cause->position->value}";
+        try {
+            $eventStore->append(
+                Event::create('PaymentRequested', ['orderId' => $orderId], tags: ["order:$orderId", $reactionTag]),
+                AppendCondition::create(Query::fromItems(QueryItem::create(tags: $reactionTag)), after: $cause->position),
+            );
+        } catch (ConditionalAppendFailed) {
+            // the reaction was appended before
+        }
+    },
+    filter: Query::fromItems(QueryItem::create(eventTypes: 'OrderPlaced')),
+);
+```
+
+### With a domain rule
+
+If the reaction also depends on other events, `ConditionalAppendFailed` can mean that the reaction exists already, or that one of those events was appended in the meantime. Start over in both cases, the next read tells which one it was.
+
+This subscriber only requests a payment if the order wasn't cancelled:
+
+```php
+use Wwwision\DCBEventStore\AppendCondition\AppendCondition;
+use Wwwision\DCBEventStore\Event\Event;
+use Wwwision\DCBEventStore\Event\Tag;
+use Wwwision\DCBEventStore\Exceptions\ConditionalAppendFailed;
+use Wwwision\DCBEventStore\Query\Query;
+use Wwwision\DCBEventStore\Query\QueryItem;
+use Wwwision\DCBEventStore\SequencedEvent\SequencedEvent;
+use Wwwision\SubscriptionEngine\Subscriber\Subscriber;
+
+Subscriber::create(
+    id: 'request-payment',
+    handler: function (SequencedEvent $cause) use ($eventStore): void {
+        $orderId = json_decode($cause->event->data->value, true)['orderId'];
+        $reactionTag = Tag::fromString("reaction:request-payment:{$cause->position->value}");
+        $query = Query::fromItems(
+            QueryItem::create(tags: [$reactionTag]),
+            QueryItem::create(eventTypes: 'OrderCancelled', tags: "order:$orderId"),
+        );
+        for ($attempt = 1; ; $attempt++) {
+            $alreadyAppended = false;
+            $cancelled = false;
+            $lastPosition = null;
+            foreach ($eventStore->read($query) as $event) {
+                $alreadyAppended = $alreadyAppended || $event->event->tags->contain($reactionTag);
+                $cancelled = $cancelled || $event->event->type->value === 'OrderCancelled';
+                $lastPosition = $event->position;
+            }
+            // Check this first: The reaction itself could violate a domain rule
+            if ($alreadyAppended) {
+                return;
+            }
+            if ($cancelled) {
+                return;
+            }
+            try {
+                $eventStore->append(
+                    Event::create('PaymentRequested', ['orderId' => $orderId], tags: ["order:$orderId", $reactionTag]),
+                    AppendCondition::create($query, after: $lastPosition),
+                );
+                return;
+            } catch (ConditionalAppendFailed $e) {
+                if ($attempt === 5) {
+                    throw $e;
+                }
+            }
+        }
+    },
+    filter: Query::fromItems(QueryItem::create(eventTypes: 'OrderPlaced')),
+);
+```
+
+The last exception is thrown on purpose: The subscription then stops with the status `ERROR` instead of skipping the event.
+
+> [!IMPORTANT]
+> Read the reaction tag and the events of the domain rule with a single query, and use the same query for the append condition. If you need several reads, the last position of one of them is not a safe value for `after`. See [chained reads](https://dcb.events/topics/chained-reads/) for what to use instead.
+
+### Good to know
+
+- **Append all events of a reaction at once**, each with the reaction tag. With several `append()` calls, the first one would prevent the others from being repeated. If you can't avoid them, add the step to the tag, for example `reaction:request-payment:1234:reminder`
+- **The subscriber is part of the tag**, because otherwise two subscribers reacting to the same event would block each other
+- **`reset()` doesn't repeat reactions.** Events that were appended before are skipped when the subscriber handles past events again
+- **Keep the name in the tag** if you rename the subscriber. The same goes for the positions: If you import the events into another event store and they change, existing reactions are no longer recognized
+- **Tags are more restrictive than subscription ids:** They can't contain dots and are limited to 150 characters. Use a shorter or adjusted name in the tag if necessary
+- **Use a `limit`** for [catch-ups](https://github.com/bwaidelich/subscription-engine#process-a-large-backlog-in-batches). Otherwise a process that runs out of memory starts over with the same events every time. This doesn't replace the reaction tag, because a process can still be killed between the two writes
+
 ## Next steps
 
 The [guides of the Subscription Engine](https://github.com/bwaidelich/subscription-engine#guides) explain how to rebuild projections, handle failures and more. To process events in the background, see [wwwision/subscription-engine-worker](https://github.com/bwaidelich/subscription-engine-worker).
