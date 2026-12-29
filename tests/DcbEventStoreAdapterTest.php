@@ -8,15 +8,12 @@ use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use stdClass;
-use Wwwision\DCBEventStore\AppendCondition\AppendCondition;
 use Wwwision\DCBEventStore\Event\Event;
-use Wwwision\DCBEventStore\Event\Events;
 use Wwwision\DCBEventStore\EventStore;
 use Wwwision\DCBEventStore\InMemoryEventStore\InMemoryEventStore;
 use Wwwision\DCBEventStore\Query\Query;
 use Wwwision\DCBEventStore\Query\QueryItem;
 use Wwwision\DCBEventStore\ReadOptions as DcbReadOptions;
-use Wwwision\DCBEventStore\SequencedEvent\SequencedEvents;
 use Wwwision\SubscriptionEngine\EventStore\ReadOptions;
 use Wwwision\SubscriptionEngine\Subscription\Position;
 use Wwwision\SubscriptionEngineDcbAdapter\DcbEventStoreAdapter;
@@ -104,11 +101,13 @@ final class DcbEventStoreAdapterTest extends TestCase
 
     public function test_lastPosition_reads_only_one_event(): void
     {
-        $eventStore = self::recordingEventStore(InMemoryEventStore::create());
+        $inner = InMemoryEventStore::create();
+        // not a class of its own, because append() has another return type since dcb-eventstore 6
+        $eventStore = $this->createMock(EventStore::class);
+        $eventStore->expects(self::once())->method('read')
+            ->with(self::anything(), self::callback(static fn (DcbReadOptions $options) => $options->backwards && $options->limit === 1))
+            ->willReturnCallback($inner->read(...));
         (new DcbEventStoreAdapter($eventStore))->lastPosition();
-        self::assertCount(1, $eventStore->readOptions);
-        self::assertTrue($eventStore->readOptions[0]->backwards);
-        self::assertSame(1, $eventStore->readOptions[0]->limit);
     }
 
     private static function even(): Query
@@ -126,29 +125,5 @@ final class DcbEventStoreAdapterTest extends TestCase
             $positions[] = $this->adapter->eventPosition($event)->value;
         }
         return $positions;
-    }
-
-    private static function recordingEventStore(EventStore $inner): EventStore
-    {
-        return new class ($inner) implements EventStore {
-            /** @var list<DcbReadOptions> */
-            public array $readOptions = [];
-
-            public function __construct(private readonly EventStore $inner)
-            {
-            }
-
-            public function read(Query $query, DcbReadOptions|null $options = null): SequencedEvents
-            {
-                $options ??= DcbReadOptions::create();
-                $this->readOptions[] = $options;
-                return $this->inner->read($query, $options);
-            }
-
-            public function append(Events|Event $events, AppendCondition|null $condition = null): void
-            {
-                $this->inner->append($events, $condition);
-            }
-        };
     }
 }
